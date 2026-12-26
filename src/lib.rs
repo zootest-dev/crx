@@ -2,7 +2,7 @@
     clippy::all,
     clippy::dbg_macro,
     clippy::todo,
-    clippy::empty_enum,
+    clippy::empty_enums,
     clippy::enum_glob_use,
     clippy::mem_forget,
     clippy::unused_self,
@@ -11,9 +11,8 @@
     clippy::needless_borrow,
     clippy::match_wildcard_for_single_variants,
     clippy::if_let_mutex,
-    clippy::mismatched_target_os,
+    unexpected_cfgs,
     clippy::await_holding_lock,
-    clippy::match_on_vec_items,
     clippy::imprecise_flops,
     clippy::suboptimal_flops,
     clippy::lossy_float_literal,
@@ -38,12 +37,12 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg, doc_auto_cfg))]
 #![cfg_attr(test, allow(clippy::float_cmp))]
-#![cfg_attr(not(test), warn(clippy::print_stdout, clippy::dbg_macro))]
+#![cfg_attr(not(test), warn(clippy::print_stdout))]
 //! A library to read and write CRX packages.
 //!
 //! ## About
 //!
-//! Chrome web extensions and themes are packaged as CRX packages.
+//! Chromium distributes extensions, themes and native components as CRX packages.
 //!
 //! The CRX package format prepends a Protocol Buffer to a message that can contain an unlimited number of public key and signature proofs.
 //!
@@ -75,7 +74,8 @@
 //!
 //! println!("Chrome web extension ID: {}", crx.id);
 //!
-//! fs::write("test/extension.crx", crx.to_crx())?;
+//! let package = crx.to_crx();
+//! # Crx::try_from(package)?.verify()?;
 //! #
 //! # Ok(())
 //! # }
@@ -85,15 +85,14 @@
 //!
 //! ```
 //! use crx::Crx;
-//! use std::fs;
-//!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let crx = Crx::read_crx_file("test/extension.crx")?;
 //! assert!(crx.verify().is_ok());
 //!
 //! println!("Chrome web extension ID: {}", crx.id);
 //!
-//! fs::write("test/extension.zip", crx.as_bytes())?;
+//! let archive = crx.as_bytes();
+//! # assert!(archive.starts_with(b"PK"));
 //! #
 //! # Ok(())
 //! # }
@@ -143,6 +142,13 @@ pub const CRX_HEADER: &[u8; 16] = b"CRX3 SignedData\x00";
 
 /// The CRX version identifier (v3).
 pub const CRX_VERSION: [u8; 4] = [3_u8, 0, 0, 0];
+
+/// SHA-256 of the production publisher's DER SubjectPublicKeyInfo.
+/// Matches `kPublisherKeyHash` in Chromium's `components/crx_file/crx_verifier.cc`.
+pub const CHROMIUM_PUBLISHER_KEY_HASH: [u8; 32] = [
+    0x61, 0xf7, 0xf2, 0xa6, 0xbf, 0xcf, 0x74, 0xcd, 0x0b, 0xc1, 0xfe, 0x24, 0x97, 0xcc, 0x9b, 0x04,
+    0x25, 0x4c, 0x65, 0x8f, 0x79, 0xf2, 0x14, 0x53, 0x92, 0x86, 0x7e, 0xa8, 0x36, 0x63, 0x67, 0xcf,
+];
 
 #[cfg(target_family = "wasm")]
 use rand::thread_rng;
@@ -310,6 +316,7 @@ impl Crx {
                     signature: Some(signature.to_owned()),
                 })
                 .collect(),
+            verified_contents: None,
             signed_header_data: Some(crx_signed_data),
         };
 
@@ -320,14 +327,40 @@ impl Crx {
         })
     }
 
-    /// Verify the integrity of a CRX package.
+    /// Verify every signature and require a signer matching the signed CRX ID.
+    /// Use [`Self::verify_component`] for a known Chromium component.
     pub fn verify(&self) -> Result<()> {
+        self.verify_with_required_keys(&[])
+    }
+
+    /// Require both the expected component key and Chromium's production publisher.
+    ///
+    /// Supply the SHA-256 digest of the component's DER SubjectPublicKeyInfo
+    /// from a trusted source, independent of the downloaded package.
+    pub fn verify_component(&self, component_key_hash: &[u8; 32]) -> Result<()> {
+        if self.id.as_ref() != &component_key_hash[..CRX_ID_SIZE] {
+            return Err(Error::IdMismatch);
+        }
+        self.verify_with_required_keys(&[*component_key_hash, CHROMIUM_PUBLISHER_KEY_HASH])
+    }
+
+    /// Verify the package and require a signature from every specified key.
+    ///
+    /// Each entry is the full SHA-256 digest of a DER SubjectPublicKeyInfo.
+    /// An empty slice has the same semantics as [`Self::verify`].
+    pub fn verify_with_required_keys(&self, required_key_hashes: &[[u8; 32]]) -> Result<()> {
         if self.file_header.sha256_with_rsa.is_empty()
             && self.file_header.sha256_with_ecdsa.is_empty()
         {
             return Err(Error::MissingAsymmetricProofs);
         }
 
+        // The public ID and header can both change after parsing.
+        if self.id != self.file_header.signed_id()? {
+            return Err(Error::IdMismatch);
+        }
+
+        let mut signer_hashes = Vec::<[u8; 32]>::new();
         let signed_header_data = self.file_header.signed_header_data();
 
         let crx_proof = Proof::new(signed_header_data, self.data.to_owned());
@@ -344,6 +377,7 @@ impl Crx {
 
                 let signature = key_proof.signature();
                 rsa_public_key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, signature)?;
+                signer_hashes.push(Sha256::digest(public_key).into());
             }
         }
 
@@ -358,7 +392,22 @@ impl Crx {
                     VerifyingKey::<NistP256>::from_public_key_der(public_key)?;
 
                 ecdsa_verifying_key.verify(crx_proof.as_ref(), &ecdsa_signature)?;
+                signer_hashes.push(Sha256::digest(public_key).into());
             }
+        }
+
+        // The ID uses only the first 128 bits. Pins always match all 256 bits.
+        if !signer_hashes
+            .iter()
+            .any(|hash| hash.starts_with(self.id.as_ref()))
+        {
+            return Err(Error::IdMismatch);
+        }
+        if !required_key_hashes
+            .iter()
+            .all(|hash| signer_hashes.contains(hash))
+        {
+            return Err(Error::MissingRequiredKey);
         }
 
         Ok(())
@@ -376,7 +425,8 @@ impl Crx {
         Ok(fs::write(path, self.to_crx())?)
     }
 
-    /// Return a CRX package.
+    /// Encode a CRX package. Protobuf serialization can change the header's
+    /// wire encoding, so the result may differ from the original bytes.
     pub fn to_crx(&self) -> Vec<u8> {
         let crx_file_header = self.file_header.encode_to_vec();
 
@@ -401,9 +451,16 @@ impl Crx {
         crx_data
     }
 
-    /// Get the data of this CRX package.
+    /// Get the ZIP archive following the CRX header.
     pub fn as_bytes(&self) -> &[u8] {
         self.data.as_slice()
+    }
+}
+
+impl crx3::CrxFileHeader {
+    fn signed_id(&self) -> Result<Id> {
+        let signed_data = crx3::SignedData::decode(self.signed_header_data())?;
+        Id::try_from(signed_data.crx_id())
     }
 }
 
@@ -411,6 +468,14 @@ impl TryFrom<Vec<u8>> for Crx {
     type Error = Error;
 
     fn try_from(crx_data: Vec<u8>) -> Result<Self> {
+        Self::try_from(crx_data.as_slice())
+    }
+}
+
+impl TryFrom<&[u8]> for Crx {
+    type Error = Error;
+
+    fn try_from(crx_data: &[u8]) -> Result<Self> {
         if crx_data.len() < CRX_MAGIC.len() + CRX_VERSION.len() + CRX_SIZE_HINT {
             return Err(Error::InvalidSize);
         }
@@ -434,31 +499,27 @@ impl TryFrom<Vec<u8>> for Crx {
                 .try_into()
                 .expect("Failed to get CRX header length"),
         );
-        if crx_header_length == 0 {
+        if crx_header_length == 0 || crx_header_length >= i32::MAX as u32 {
             return Err(Error::InvalidFileHeaderSize);
         }
 
         let offset = offset + CRX_SIZE_HINT;
-        let crx_file_header =
-            crx3::CrxFileHeader::decode(&crx_data[offset..offset + crx_header_length as usize])?;
-
-        let signed_header_data = crx_file_header.signed_header_data();
-
-        let crx_signed_data = crx3::SignedData::decode(signed_header_data)?;
-
-        let crx_id_data = crx_signed_data.crx_id();
-        if crx_id_data.len() != CRX_ID_SIZE {
-            return Err(Error::InvalidIdSize);
+        let header = crx_data[offset..]
+            .get(..crx_header_length as usize)
+            .ok_or(Error::InvalidFileHeaderSize)?;
+        // Chromium rejects ZIP end-of-directory records in the CRX header.
+        if header
+            .windows(4)
+            .any(|token| matches!(token, b"PK\x05\x06" | b"PK\x06\x07" | b"PK\x06\x06"))
+        {
+            return Err(Error::InvalidFileHeader);
         }
-
-        let crx_id = Id::try_from(crx_id_data)?;
-
-        let offset = offset + crx_header_length as usize;
+        let file_header = crx3::CrxFileHeader::decode(header)?;
 
         Ok(Self {
-            id: crx_id,
-            file_header: crx_file_header,
-            data: crx_data[offset..crx_data.len()].to_vec(),
+            id: file_header.signed_id()?,
+            file_header,
+            data: crx_data[offset + header.len()..].to_vec(),
         })
     }
 }

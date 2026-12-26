@@ -3,7 +3,7 @@ name = "crx"
 version = "0.1.0"
 edition = "2021"
 authors = ["realtimetodie"]
-description = "A library to read and write as CRX packages"
+description = "Read, sign and verify CRX3 packages"
 keywords = [
     "browser",
     "browser extension",
@@ -24,7 +24,7 @@ categories = [
 ]
 license = "GPL-3.0"
 documentation = "https://docs.rs/crx/"
-repository = "https://github.com/realtimetodie/crx"
+repository = "https://github.com/zootest-dev/crx"
 rust-version = "1.65"
 
 [package.metadata.docs.rs]

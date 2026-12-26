@@ -22,6 +22,9 @@ pub enum Error {
     /// Invalid CRX file header size error.
     InvalidFileHeaderSize,
 
+    /// A ZIP end-of-directory marker appears inside the CRX header.
+    InvalidFileHeader,
+
     /// Protobuf decode error.
     ProtobufDecodeError(prost::DecodeError),
 
@@ -30,6 +33,12 @@ pub enum Error {
 
     /// Missing asymmetric proofs error.
     MissingAsymmetricProofs,
+
+    /// The signed ID does not identify the expected signer.
+    IdMismatch,
+
+    /// A required public key did not sign the package.
+    MissingRequiredKey,
 
     /// Empty asymmetric keys error.
     EmptyAsymmetricKeys,
@@ -102,11 +111,14 @@ impl fmt::Display for Error {
         match self {
             Error::InvalidSize => f.write_str("invalid CRX size"),
             Error::InvalidFileHeaderSize => f.write_str("invalid CRX file header size"),
+            Error::InvalidFileHeader => f.write_str("invalid CRX file header"),
             Error::InvalidMagicNumber => f.write_str("invalid CRX magic number"),
             Error::UnsupportedVersion => f.write_str("unsupported CRX version"),
             Error::ProtobufDecodeError(err) => write!(f, "Protocol buffer decode error: {}", err),
             Error::InvalidIdSize => f.write_str("invalid CRX ID size"),
             Error::MissingAsymmetricProofs => f.write_str("missing asymmetric proofs"),
+            Error::IdMismatch => f.write_str("CRX ID does not match the signing key"),
+            Error::MissingRequiredKey => f.write_str("missing required signing key"),
             Error::EmptyAsymmetricKeys => f.write_str("empty asymmetric keys"),
             #[cfg(feature = "std")]
             Error::Io(err) => write!(f, "{}", err),

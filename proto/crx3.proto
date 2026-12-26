@@ -18,7 +18,7 @@ package crx_file;
 // client to safely handle in memory.
 
 message CrxFileHeader {
-  // PSS signature with RSA public key. The public key is formatted as a
+  // PKCS#1 v1.5 signature with RSA public key. The public key is formatted as a
   // X.509 SubjectPublicKeyInfo block, as in CRX₂. In the common case of a
   // developer key proof, the first 128 bits of the SHA-256 hash of the
   // public key must equal the crx_id.
@@ -28,6 +28,9 @@ message CrxFileHeader {
   // named-curve format.
   // The pinned algorithm will be this, at least on 2017-01-01.
   repeated AsymmetricKeyProof sha256_with_ecdsa = 3;
+
+  // GZIP-compressed UTF-8 verified contents, as defined by Chromium.
+  optional bytes verified_contents = 4;
 
   // The binary form of a SignedData message. We do not use a nested
   // SignedData message, as handlers of this message must verify the proofs
